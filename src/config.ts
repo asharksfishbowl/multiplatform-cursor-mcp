@@ -7,7 +7,7 @@ export interface Config {
     host: string
     port: number
     tokenFile: string
-    /** A N.A.M.E.C checkout: its Global\NamecBuild lock script and its stop pattern. */
+    /** A N.A.M.E.C checkout: its Global\NamecBuild lock script, its stop pattern and the script that installs this server. */
     checkout: string
     /** The wildcard-queue.groovy for each session's // DESKTOP: block. */
     queue: string
@@ -31,5 +31,6 @@ export function loadConfig(argv: string[]): Config {
 export const paths = (c: Config) => ({
     lock: path.join(c.checkout, 'Tools', 'Build', 'namec-build-lock.ps1'),
     stopPattern: path.join(c.checkout, 'Tools', 'Desktop', 'stop-pattern.txt'),
+    register: path.join(c.checkout, 'Tools', 'Desktop', 'register-desktop-mcp.ps1'),
     closeOnStop: path.join(c.checkout, 'Tools', 'Desktop', 'close-on-stop.txt'),
 })

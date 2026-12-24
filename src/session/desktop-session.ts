@@ -12,6 +12,8 @@ export interface Hold { token: Promise<string>, held: Promise<string> }
 /** What a session needs of the machine; the server gives the real one, the tests a fake. */
 export interface SessionHost {
     now(): Date
+    /** The checkout's register script asked whether this install is what it would write now: exit 0 current, 3 stale, anything else unknown. */
+    installCheck(): Promise<{ code: number, text: string }>
     /** Global\NamecBuild's holder and waiters, null when free with none waiting. */
     lockBusy(): Promise<string | null>
     startHold(label: string, minutes: number): Hold
@@ -69,11 +71,15 @@ export class DesktopSessions {
         if (!(minutes >= 1 && minutes <= 240)) throw new Error('minutes must be 1 to 240')
         if (!what.trim()) throw new Error('say what the session is for')
         if (this.open) throw new Error(`a session is open: ${this.open.agent}, '${this.open.what}', ${this.open.phase === 'held' ? `until ${this.open.deadline}` : 'queued for the lock'}`)
+        const install = await this.host.installCheck()
+        if (install.code === 3) throw new Error(`desktop control is stale against main: ${install.text}; the check task re-registers it within 30 min, or run register-desktop-mcp.ps1`)
         const busy = await this.host.lockBusy()
         this.pattern = this.host.stopPattern()
         this.closeRules = this.host.closeOnStop()
         const started = this.host.now()
         const folder = await this.host.folderFor(started, agent)
+        // A check that could not answer must not stop desktop work: it is written down and the session carries on.
+        if (install.code !== 0) await this.host.log(folder, `${Utc(started)} ${agent} install check exit ${install.code}: ${install.text}`)
         const s: OpenSession = { id: randomBytes(6).toString('hex'), agent, what: what.trim(), started: Utc(started), deadline: '', token: '', folder, actions: 0, phase: 'queued', minutes }
         this.open = s
         this.ended = ''; this.turn = null
