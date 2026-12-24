@@ -13,6 +13,8 @@ import { runBounded, splitTrace } from './bounded.js'
 
 /** A lock script call's bound (1122-2): -Status takes 1-4 s. Past it the call is captured, killed and answered as timed out. */
 export const LockTimeoutS = 30
+/** The install check's bound (1215-2): it reads the config and asks GitHub for main's head. */
+export const CheckTimeoutS = 30
 /** Each step of a hang's capture: if WMI or powershell's start-up is what hangs, the capture must not hang begin_session in the probe's place. */
 const CaptureStepMs = 10_000
 const Utc = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z')
@@ -60,6 +62,12 @@ export function windowsHost(c: Config): SessionHost {
     const p = paths(c)
     return {
         now: () => new Date(),
+        async installCheck() {
+            const r = await runBounded('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', p.register, '-Check'], CheckTimeoutS * 1000, async () => '')
+            const said = r.out.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+            if (r.code === 3) return { code: 3, text: said.filter(line => line.startsWith('stale: ')).map(line => line.slice(7)).join('; ') }
+            return { code: r.code, text: [...(r.timedOut ? [`timed out after ${CheckTimeoutS} s`] : []), ...said].join(' | ') }
+        },
         async lockBusy() {
             const r = await lockScript(c, ['-Status'])
             // Unknown is busy: begin queues and its -Hold, the real arbiter, decides the turn; a throw would end begin with no session.

@@ -12,6 +12,7 @@ function fake(screens: string[][] = [], releaseFails = '') {
     let holdsAtOnce = true
     const host: SessionHost = {
         now: () => new Date('2026-11-11T12:00:00Z'),
+        installCheck: async () => ({ code: 0, text: 'current' }),
         lockBusy: async () => null,
         startHold: label => {
             held.push(label)
@@ -64,6 +65,33 @@ test('a session writes its DESKTOP block, holds and frees the lock', async () =>
     assert.match(f.queue[1], /^\/\/ DESKTOP: builder4 released Global\\NamecBuild at .*: 1 action\(s\); ended by end_session\.$/)
     assert.equal(f.state(), null)
     await assert.rejects(s.act(o.id, 'click', '5,5', async () => 'x'), /no desktop session is open/)
+})
+
+test('a stale install refuses a session, with what is stale, before the lock is asked for', async () => {
+    const f = fake(); const s = new DesktopSessions(f.host)
+    f.host.installCheck = async () => ({ code: 3, text: 'shots C:\\old -> C:\\new' })
+    f.host.lockBusy = async () => assert.fail('the lock was asked')
+    await assert.rejects(s.begin('builder4', 'x', 5), /^Error: desktop control is stale against main: shots C:\\old -> C:\\new; the check task re-registers it within 30 min, or run register-desktop-mcp\.ps1$/)
+    assert.deepEqual([f.held, f.queue, s.current()], [[], [], null])
+})
+
+test('a current install starts a session and logs nothing of the check', async () => {
+    const f = fake(); const s = new DesktopSessions(f.host); const logged: string[] = []
+    f.host.log = async (_folder, line) => { logged.push(line) }
+    await s.begin('builder4', 'x', 5)
+    assert.equal(s.current()?.phase, 'held')
+    assert.ok(!logged.some(line => /install check/.test(line)))
+})
+
+test('an install check that times out or fails is logged and the session starts', async () => {
+    for (const [code, text] of [[-1, 'timed out after 30 s'], [1, 'the file does not exist']] as const) {
+        const f = fake(); const s = new DesktopSessions(f.host); const logged: string[] = []
+        f.host.installCheck = async () => ({ code, text })
+        f.host.log = async (folder, line) => { logged.push(`${folder} ${line}`) }
+        await s.begin('builder4', 'x', 5)
+        assert.equal(s.current()?.phase, 'held')
+        assert.ok(logged.includes(`/shots/builder4 2026-11-11T12:00:00Z builder4 install check exit ${code}: ${text}`), logged.join('\n'))
+    }
 })
 
 test('a second session is refused while one is open, and another id cannot act in it', async () => {
