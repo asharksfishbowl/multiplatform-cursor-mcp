@@ -1,17 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { BeginWaitMs, ClaimMs, DesktopSessions, SessionHost, OpenSession, StopError, StatusWaitMs } from '../session/desktop-session.js'
+import { readInstallCheck } from '../session/windows-host.js'
 import type { TextLine } from '../services/windows/helper.js'
 
 // A fake machine: the queue lines, the lock's holds (each held at once, or when the test says), its timers by length, and the text each next screenshot shows.
 function fake(screens: string[][] = [], releaseFails = '') {
-    const queue: string[] = [], held: string[] = [], released: string[] = [], shots: string[] = [], calledOff: string[] = [], closed: string[] = []
+    const queue: string[] = [], held: string[] = [], released: string[] = [], shots: string[] = [], calledOff: string[] = [], closed: string[] = [], logged: string[] = []
     let state: OpenSession | null = null
     const timers = new Map<number, () => void>()
     let take: ((token: string) => void) | null = null, refuse: ((e: Error) => void) | null = null
     let holdsAtOnce = true
     const host: SessionHost = {
         now: () => new Date('2026-11-11T12:00:00Z'),
+        installCheck: async () => ({}),
         lockBusy: async () => null,
         startHold: label => {
             held.push(label)
@@ -29,13 +31,13 @@ function fake(screens: string[][] = [], releaseFails = '') {
         windowsOf: async () => [],
         closeWindow: async h => { closed.push(h); return { closed: true, text: `closed ${h} by WM_CLOSE` } },
         folderFor: async (_d, agent) => `/shots/${agent}`,
-        log: async () => {},
+        log: async (_folder, line) => { logged.push(line) },
         saveState: async s => { state = s },
         expireAfter: (ms, then) => { timers.set(ms, then); return () => { timers.delete(ms) } },
     }
     const settle = () => new Promise(done => setImmediate(done))
     return {
-        host, queue, held, released, shots, calledOff, closed, state: () => state,
+        host, queue, held, released, shots, calledOff, closed, logged, state: () => state,
         expire: (ms = 60_000) => [...timers].find(([length]) => length >= ms && ![ClaimMs, StatusWaitMs, BeginWaitMs].includes(length))?.[1](),
         timers: () => [...timers.keys()],
         fire: (ms: number) => timers.get(ms)?.(), timer: (ms: number) => timers.has(ms),
@@ -72,6 +74,45 @@ test('a second session is refused while one is open, and another id cannot act i
     await assert.rejects(s.begin('artist', 'two', 5), /a session is open: builder4/)
     await assert.rejects(s.act('other', 'click', '1,1', async () => 'x'), /session other is not the open one/)
     await s.end(o.id)
+})
+
+test('a stale install starts no session and names what is stale', async () => {
+    const f = fake(); const s = new DesktopSessions(f.host)
+    let asked = false
+    f.host.lockBusy = async () => { asked = true; return null }
+    f.host.installCheck = async () => readInstallCheck({ code: 3, out: 'stale: shots C:\\old -> C:\\new\nunknown: app (offline)\nstale: registered.app aaa -> bbb' })
+    await assert.rejects(s.begin('builder4', 'x', 5), { message: 'desktop control is stale against main: shots C:\\old -> C:\\new; registered.app aaa -> bbb; the check task re-registers it within 30 min, or run register-desktop-mcp.ps1' })
+    assert.deepEqual([asked, f.held, f.queue, f.state(), s.current()], [false, [], [], null, null])
+})
+
+test('a current install starts the session with nothing said about it', async () => {
+    const f = fake(); const s = new DesktopSessions(f.host)
+    f.host.installCheck = async () => readInstallCheck({ code: 0, out: 'unknown: app (offline)\ncurrent' })
+    const o = await s.begin('builder4', 'x', 5)
+    assert.equal(o.phase, 'held')
+    assert.ok(!f.logged.some(l => /install check/.test(l)))
+    await s.end(o.id)
+})
+
+test('a check that times out or fails still starts the session, and its log says so', async () => {
+    for (const [answer, said] of [
+        [{ code: -1, out: '', timedOut: { afterMs: 30_000, capture: '' } }, '-Check timed out after 30 s'],
+        [{ code: 1, out: 'no such file' }, '-Check exited 1: no such file'],
+    ] as const) {
+        const f = fake(); const s = new DesktopSessions(f.host)
+        f.host.installCheck = async () => readInstallCheck(answer)
+        const o = await s.begin('builder4', 'x', 5)
+        assert.equal(o.phase, 'held')
+        assert.equal(f.logged[0], `2026-11-11T12:00:00Z builder4 install check gave no answer: ${said}`)
+        await s.end(o.id)
+    }
+})
+
+test('two begins at once open one session', async () => {
+    const f = fake(); const s = new DesktopSessions(f.host)
+    const both = await Promise.allSettled([s.begin('builder4', 'one', 5), s.begin('artist', 'two', 5)])
+    assert.deepEqual(both.map(r => r.status).sort(), ['fulfilled', 'rejected'])
+    assert.equal(f.held.length, 1)
 })
 
 test('a price on screen before an action ends the session with STOP and nothing is pressed', async () => {
