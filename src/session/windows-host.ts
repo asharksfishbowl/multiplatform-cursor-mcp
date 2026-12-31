@@ -9,10 +9,12 @@ import { foregroundWindow } from '../services/window-manager/windows-manager.js'
 import { helper } from '../services/windows/helper.js'
 import { loadCloseOnStop, loadStopPattern } from './stop-words.js'
 import type { OpenSession, SessionHost } from './desktop-session.js'
-import { runBounded, splitTrace } from './bounded.js'
+import { runBounded, splitTrace, type Bounded } from './bounded.js'
 
 /** A lock script call's bound (1122-2): -Status takes 1-4 s. Past it the call is captured, killed and answered as timed out. */
 export const LockTimeoutS = 30
+/** The install check's bound (1215-2): it reads files and one git ls-remote. */
+export const InstallCheckMs = 30_000
 /** Each step of a hang's capture: if WMI or powershell's start-up is what hangs, the capture must not hang begin_session in the probe's place. */
 const CaptureStepMs = 10_000
 const Utc = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z')
@@ -56,10 +58,20 @@ async function stopWaitingHolder(token: string): Promise<{ done: boolean, text: 
         (error, stdout, stderr) => resolve({ done: !error, text: `${stdout}${stderr}`.trim() || `powershell exited ${error?.code ?? 0} saying nothing` })))
 }
 
+/** register-desktop-mcp.ps1 -Check's answer: exit 3 is stale, with its `stale:` lines; exit 0 is current; a timeout or any other exit is no answer. */
+export function readInstallCheck(r: Bounded): { stale?: string, unknown?: string } {
+    if (r.timedOut) return { unknown: `-Check timed out after ${r.timedOut.afterMs / 1000} s` }
+    if (r.code === 0) return {}
+    const lines = r.out.split(/\r?\n/).filter(Boolean)
+    if (r.code === 3) return { stale: lines.filter(l => l.startsWith('stale: ')).map(l => l.slice('stale: '.length)).join('; ') || r.out || 'it named no field' }
+    return { unknown: `-Check exited ${r.code}: ${lines.slice(-3).join(' | ')}` }
+}
+
 export function windowsHost(c: Config): SessionHost {
     const p = paths(c)
     return {
         now: () => new Date(),
+        installCheck: async () => readInstallCheck(await runBounded('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', p.register, '-Check'], InstallCheckMs, async () => '')),
         async lockBusy() {
             const r = await lockScript(c, ['-Status'])
             // Unknown is busy: begin queues and its -Hold, the real arbiter, decides the turn; a throw would end begin with no session.

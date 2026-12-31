@@ -12,6 +12,8 @@ export interface Hold { token: Promise<string>, held: Promise<string> }
 /** What a session needs of the machine; the server gives the real one, the tests a fake. */
 export interface SessionHost {
     now(): Date
+    /** The live install against main's registration script (1215-2): stale names what differs; unknown says why the check gave no answer. */
+    installCheck(): Promise<{ stale?: string, unknown?: string }>
     /** Global\NamecBuild's holder and waiters, null when free with none waiting. */
     lockBusy(): Promise<string | null>
     startHold(label: string, minutes: number): Hold
@@ -68,15 +70,20 @@ export class DesktopSessions {
         if (!/^[A-Za-z0-9~_-]{1,40}$/.test(agent)) throw new Error(`agent must be your agent name (letters, digits, ~ _ -), not '${agent}'`)
         if (!(minutes >= 1 && minutes <= 240)) throw new Error('minutes must be 1 to 240')
         if (!what.trim()) throw new Error('say what the session is for')
-        if (this.open) throw new Error(`a session is open: ${this.open.agent}, '${this.open.what}', ${this.open.phase === 'held' ? `until ${this.open.deadline}` : 'queued for the lock'}`)
+        this.refuseIfOpen()
+        const install = await this.host.installCheck()
+        if (install.stale) throw new Error(`desktop control is stale against main: ${install.stale}; the check task re-registers it within 30 min, or run register-desktop-mcp.ps1`)
         const busy = await this.host.lockBusy()
         this.pattern = this.host.stopPattern()
         this.closeRules = this.host.closeOnStop()
         const started = this.host.now()
         const folder = await this.host.folderFor(started, agent)
+        this.refuseIfOpen() // another begin may have opened one while this one's checks ran
         const s: OpenSession = { id: randomBytes(6).toString('hex'), agent, what: what.trim(), started: Utc(started), deadline: '', token: '', folder, actions: 0, phase: 'queued', minutes }
         this.open = s
         this.ended = ''; this.turn = null
+        // A broken check must not stop desktop work: the session goes on and its log says so.
+        if (install.unknown) await this.host.log(folder, `${Utc(started)} ${agent} install check gave no answer: ${install.unknown}`)
         const hold = this.hold = this.host.startHold(`desktop ${agent}`, minutes)
         void hold.token.then(token => { if (this.open === s) { s.token = token; return this.host.saveState(s) } }, () => undefined)
         let stopWait = () => {}
@@ -90,6 +97,10 @@ export class DesktopSessions {
         this.turn = hold.held.then(token => this.held(s, token, true), e => this.notStarted(s, e))
             .catch(e => this.host.log(folder, `${Utc(this.host.now())} ${agent} after its turn: ${e?.message ?? e}`))
         return s
+    }
+
+    private refuseIfOpen(): void {
+        if (this.open) throw new Error(`a session is open: ${this.open.agent}, '${this.open.what}', ${this.open.phase === 'held' ? `until ${this.open.deadline}` : 'queued for the lock'}`)
     }
 
     /** The lock is the session's: its minutes, and for a session that queued its claim window, start now, before anything else is awaited. */
